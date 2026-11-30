@@ -229,6 +229,7 @@ canvas#c{display:block;width:100%;height:auto;aspect-ratio:5/3;border:0;position
       <h2 class="section-label"><span class="glyph">◈</span> Environment</h2>
       <div class="field"><label for="fishN">Fish population</label><input id="fishN" type="number" value="150" min="0"></div>
       <div class="field"><label for="predN">Sharks</label><input id="predN" type="number" value="4" min="0"></div>
+       <div class="field"><label for="timeLimit">Stop after (seconds)<br><span style="color:var(--muted);font-size:10px">0 = unlimited</span></label><input id="timeLimit" type="number" value="0" min="0" step="1"></div>
     </section>
 
     <div class="control-divider"></div>
@@ -410,7 +411,7 @@ function recordPopulation(){
 const REPRODUCTION_RATE_PERCENT = 0.025;
 // Reproduction model: fish mature after 500 simulation steps.
 // A hard population cap prevents unlimited numerical growth.
-const FISH_MATURITY_AGE = 500;
+const FISH_MATURITY_AGE = 1;
 const MAX_FISH_POPULATION = 300;
 
 function angleDifference(target, current){
@@ -468,10 +469,6 @@ const RULE_FOCUSES = [
     ["none","None"],
     ["closest","Closest fish"],
     ["furthest","Furthest fish"],
-    ["most-different","Most different direction from mine"],
-    ["most-similar","Most similar direction to mine"],
-    ["fastest","Fastest fish"],
-    ["slowest","Slowest fish"],
     ["toward-me","Fish moving towards me"],
     ["away-from-me","Fish moving away from me"],
     ["random","Random visible fish"]
@@ -541,7 +538,6 @@ function selectFocusedFish(observer, candidates, focus){
     const decorated=candidates.map(fish=>({
         fish,
         pos:relativePosition(observer,fish),
-        headingDifference:Math.abs(angleDifference(fish.a,observer.a))
     }));
     let pool=decorated;
 
@@ -567,10 +563,6 @@ function selectFocusedFish(observer, candidates, focus){
     const score={
         closest:x=>-distance(x),
         furthest:x=>distance(x),
-        "most-different":x=>x.headingDifference,
-        "most-similar":x=>-x.headingDifference,
-        fastest:x=>speed(x),
-        slowest:x=>-speed(x),
         "toward-me":x=>Math.cos(angleDifference(Math.atan2(-x.pos.dy,-x.pos.dx),x.fish.a)),
         "away-from-me":x=>-Math.cos(angleDifference(Math.atan2(-x.pos.dy,-x.pos.dx),x.fish.a))
     }[focus];
@@ -628,6 +620,7 @@ function init(){
             speed:FISH_BASE_SPEED*speedFactor,
             burstRemaining:0,
             burstCooldown:0,
+            burstSpeed:FISH_BASE_SPEED*speedFactor,
             age:0
         });
     }
@@ -775,6 +768,19 @@ function tick(){
     }
     lastTickTimestamp = now;
 
+    // A limit of 0 (or blank/invalid) means unlimited runtime.
+    // Elapsed time counts only while running, because pauseSim resets the timestamp.
+    const configuredTimeLimit = Number(document.getElementById("timeLimit").value);
+    if(Number.isFinite(configuredTimeLimit) && configuredTimeLimit > 0 &&
+       elapsedSimulationSeconds >= configuredTimeLimit){
+        elapsedSimulationSeconds = configuredTimeLimit;
+        pauseSim();
+        const status = document.getElementById("chartStatus");
+        if(status) status.textContent = `Time limit reached · ${formatElapsedTime(elapsedSimulationSeconds)}`;
+        draw();
+        return;
+    }
+
     // Rules are read directly from the IF–THEN dropdowns below.
 
     let fv = FISH_VISION_RADIUS;
@@ -887,7 +893,7 @@ preds.forEach(other=>{
     // All fish make decisions from the same pre-movement snapshot.
     const fishState = fish.map(f => ({
         id:f.id, x:f.x, y:f.y, a:f.a, speedFactor:f.speedFactor,
-        speed:f.speed, burstRemaining:f.burstRemaining, burstCooldown:f.burstCooldown,
+        speed:f.speed, burstRemaining:f.burstRemaining, burstCooldown:f.burstCooldown, burstSpeed:f.burstSpeed,
         age:f.age || 0
     }));
     const rules = Array.from(document.querySelectorAll("#ruleBuilder .rule-row")).map(row=>({
@@ -936,8 +942,8 @@ preds.forEach(other=>{
         }
 
         // Hard-coded instinct: turn away from every visible predator.
-        // This is deliberately not available in the rule menus.
-        let instinctMultiplier=1;
+        // Shark avoidance controls heading, while acceleration uses one shared
+        // fatigue cycle for both predator escape and social speed imitation.
         if(predatorThreat){
             let fleeX=0, fleeY=0;
             visiblePredators.forEach(p=>{
@@ -950,22 +956,6 @@ preds.forEach(other=>{
                 const fleeAngle=Math.atan2(fleeY,fleeX);
                 f.a += angleDifference(fleeAngle,f.a)*0.32;
             }
-
-            // Repeating emergency cycle while a predator remains visible:
-            // 6 frames at 2× speed, then 2 frames at normal speed.
-            if(f.burstRemaining>0){
-                instinctMultiplier=2;
-                f.burstRemaining--;
-                if(f.burstRemaining===0) f.burstCooldown=2;
-            } else if(f.burstCooldown>0){
-                f.burstCooldown--;
-            } else {
-                f.burstRemaining=7; // current frame plus seven following frames
-                instinctMultiplier=2;
-            }
-        } else {
-            f.burstRemaining=0;
-            f.burstCooldown=0;
         }
 
         // Baseline personal-space response remains independent of user rules.
@@ -980,10 +970,37 @@ preds.forEach(other=>{
         });
 
         f.baseSpeed=fs*f.speedFactor;
-        if(predatorThreat){
-            // Emergency instinct has priority over social speed imitation.
-            f.speed=f.baseSpeed*instinctMultiplier;
+
+        // A single shared fatigue state governs every acceleration source.
+        // An active burst always completes its 8 steps, even if its original
+        // trigger disappears. A new trigger cannot bypass the 8-step recovery.
+        const socialAcceleration = copiedSpeed!==null && copiedSpeed>f.baseSpeed;
+        const accelerationRequested = predatorThreat || socialAcceleration;
+
+        if(f.burstRemaining>0){
+            // If a shark appears during a social burst, retain the burst and
+            // raise its speed to the emergency escape level when necessary.
+            if(predatorThreat){
+                f.burstSpeed=Math.max(f.burstSpeed, f.baseSpeed*2);
+            }
+            f.speed=f.burstSpeed;
+            f.burstRemaining--;
+            if(f.burstRemaining===0) f.burstCooldown=4;
+        } else if(f.burstCooldown>0){
+            // Mandatory recovery: neither shark danger nor imitation can
+            // trigger acceleration until all cooldown steps have elapsed.
+            f.speed=f.baseSpeed;
+            f.burstCooldown--;
+        } else if(accelerationRequested){
+            // Start an 8-step burst. Shark escape uses 2× baseline speed;
+            // social imitation uses the selected neighbour's copied speed.
+            f.burstSpeed=predatorThreat
+                ? Math.max(f.baseSpeed*2, socialAcceleration ? copiedSpeed : 0)
+                : copiedSpeed;
+            f.burstRemaining=7; // this frame plus seven subsequent frames
+            f.speed=f.burstSpeed;
         } else if(copiedSpeed!==null){
+            // Copying a slower/equal speed is not an acceleration burst.
             f.speed=copiedSpeed;
         } else {
             f.speed=f.baseSpeed;
@@ -1010,6 +1027,7 @@ preds.forEach(other=>{
                 speed:FISH_BASE_SPEED*speedFactor,
                 burstRemaining:0,
                 burstCooldown:0,
+                burstSpeed:FISH_BASE_SPEED*speedFactor,
                 age:0
             });
             totalBirths++;
